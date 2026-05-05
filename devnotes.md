@@ -18,9 +18,11 @@ Distance ranking uses the minimum ECI separation for each other catalog object o
 
 The command uses only the Go standard library plus the SGP4 package named in the project notes.  CLI parsing uses `flag` to keep the first command small.
 
-The hill-climbing mode starts from the sampled catalog orbit and evaluates one random neighboring orbit per step.  A candidate replaces the current orbit only when it reduces the average distance of the closest approaches inside the configured close-approach threshold.  The mutated orbit uses `sgp4go.TLE.Set` rather than rewriting TLE text.
+The hill-climbing mode starts from the sampled catalog orbit and evaluates one random neighboring orbit per step.  A candidate replaces the current orbit only when it reduces the filled top-N average, where N comes from `-top`: real close approaches inside the threshold plus threshold-distance fillers for missing slots.  The mutated orbit uses `sgp4go.TLE.Set` rather than rewriting TLE text.
 
 The S2 index is opt-in through `--s2-index LEVEL` and only applies during hill climbing.  The index stores catalog positions by S2 cell for each sampled tick, using the ECI position direction as the spherical coordinate and ignoring altitude.  Candidate evaluation covers the S2 cells intersecting the close-approach cap, then applies the exact ECI distance threshold; final reporting still uses the exact all-object scan.
+
+The TUI mode repeatedly samples and climbs candidate orbits, using the first iteration as the initial score to beat.  A later orbit replaces the displayed best orbit only when its filled top-N average is lower.  The TUI redraws a plain ASCII bar chart in place and uses the close-approach threshold as the fixed bar limit.
 
 The Makefile builds the binary into `bin/kesslerize`.  The download target fetches the CelesTrak Starlink TLE catalog into `starlink.tle` by default.  The run target uses that same file by default and accepts `TLE`, `CLIMB`, `S2_INDEX`, and `CLOSE_APPROACH` overrides.
 
@@ -37,3 +39,4 @@ The Makefile builds the binary into `bin/kesslerize`.  The download target fetch
 - [x] Add optional hill-climbing for sampled orbits.
 - [x] Add an opt-in S2 index for hill-climbing evaluations.
 - [x] Add close-approach thresholding for scoring and reporting.
+- [x] Add continuous TUI search mode.

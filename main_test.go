@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"math"
 	"os"
@@ -77,6 +78,24 @@ func TestParseDistanceKM(t *testing.T) {
 	}
 }
 
+func TestFilledAverageClosestDistanceUsesThresholdForMissingSlots(t *testing.T) {
+	score, err := filledAverageClosestDistance([]closestApproach{{distanceKM: 25}}, 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if score != 92.5 {
+		t.Fatalf("score = %f, want 92.5", score)
+	}
+
+	score, err = filledAverageClosestDistance(nil, 10, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if score != 100 {
+		t.Fatalf("empty score = %f, want 100", score)
+	}
+}
+
 func TestRunCommandReportsClosestApproach(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sample.tle")
@@ -139,7 +158,7 @@ func TestRunCommandWithClimbReportsFinalOrbit(t *testing.T) {
 		"Initial orbit: ISS (ZARYA)",
 		"Final orbit: ISS (ZARYA)",
 		"Climb steps: 2",
-		"Initial close-approach average km:",
+		"Initial filled top-1 average km:",
 		"Final orbit elements:",
 		"Closest approaches within threshold: 1",
 	} {
@@ -161,7 +180,7 @@ func TestRunCommandWithS2IndexReportsIndexedObjective(t *testing.T) {
 		"-tle", path,
 		"-duration", "2s",
 		"-step", "1s",
-		"-top", "1",
+		"-top", "2",
 		"-target", "25544",
 		"-start", "2020-12-14T00:00:00Z",
 		"-seed", "1",
@@ -175,8 +194,8 @@ func TestRunCommandWithS2IndexReportsIndexedObjective(t *testing.T) {
 	output := stdout.String()
 	for _, want := range []string{
 		"S2 index level: 7",
-		"Initial close-approach average km: 0.000",
-		"Final close-approach average km: 0.000",
+		"Initial filled top-2 average km: 50.000",
+		"Final filled top-2 average km: 50.000",
 		"Closest approaches within threshold: 1",
 	} {
 		if !strings.Contains(output, want) {
@@ -186,6 +205,8 @@ func TestRunCommandWithS2IndexReportsIndexedObjective(t *testing.T) {
 	for _, reject := range []string{
 		"exact close-approach average",
 		"indexed close-approach average",
+		"close-approach average",
+		"close-approach sum",
 	} {
 		if strings.Contains(output, reject) {
 			t.Fatalf("output contains %q:\n%s", reject, output)
@@ -209,5 +230,92 @@ func TestS2IndexRequiresClimb(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "-s2-index requires -climb") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestRenderTUIShowsBestCloseApproaches(t *testing.T) {
+	objects, err := readTLEs(strings.NewReader(issTLE + "\n" + issCopyTLE + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	evaluation := orbitEvaluation{
+		orbit: objects[0],
+		approaches: []closestApproach{
+			{
+				object:     objects[1],
+				distanceKM: 25,
+				at:         time.Date(2020, 12, 14, 0, 0, 0, 0, time.UTC),
+			},
+		},
+		scoreKM: 25,
+	}
+	var stdout bytes.Buffer
+	err = renderTUI(&stdout, tuiState{
+		iteration:       2,
+		bestIteration:   1,
+		promoted:        false,
+		current:         evaluation,
+		best:            evaluation,
+		catalogCount:    2,
+		closeApproachKM: 100,
+		top:             1,
+		start:           time.Date(2020, 12, 14, 0, 0, 0, 0, time.UTC),
+		duration:        2 * time.Second,
+		step:            time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	output := stdout.String()
+	for _, want := range []string{
+		"Kesslerize TUI",
+		"Best filled top-1 average km: 25.000",
+		"Top 1 close approaches",
+		"ISS COPY",
+		"Press Ctrl-C to stop.",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q:\n%s", want, output)
+		}
+	}
+	if !strings.Contains(output, "#") {
+		t.Fatalf("output missing bar:\n%s", output)
+	}
+}
+
+func TestRunTUIRunsBoundedIterations(t *testing.T) {
+	objects, err := readTLEs(strings.NewReader(issTLE + "\n" + issCopyTLE + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout bytes.Buffer
+	err = runTUI(context.Background(), &stdout, objects, sampleTimes(time.Date(2020, 12, 14, 0, 0, 0, 0, time.UTC), 2*time.Second, time.Second), nil, runOptions{
+		duration:        2 * time.Second,
+		step:            time.Second,
+		top:             1,
+		closeApproachKM: 100,
+		seed:            1,
+		climbSteps:      0,
+		s2IndexLevel:    disabledS2Index,
+		start:           time.Date(2020, 12, 14, 0, 0, 0, 0, time.UTC),
+		tui:             true,
+	}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	output := stdout.String()
+	for _, want := range []string{
+		"Kesslerize TUI",
+		"Iteration: 2",
+		"Top 1 close approaches",
+		"ISS",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q:\n%s", want, output)
+		}
 	}
 }
