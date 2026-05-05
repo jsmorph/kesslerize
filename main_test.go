@@ -114,16 +114,21 @@ func TestFilledAverageClosestDistanceUsesThresholdForMissingSlots(t *testing.T) 
 	}
 }
 
-func TestRandomLEOElementsStayInReasonableRange(t *testing.T) {
+func TestRandomCatalogLEOElementsStayInReasonableRange(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
+	anchor := catalogLEOAnchor{
+		perigeeAltitudeKM: 550,
+		apogeeAltitudeKM:  560,
+		inclinationDeg:    53,
+	}
 	for i := 0; i < 1000; i++ {
-		elements := randomLEOElements(rng)
+		elements := randomCatalogLEOElements(anchor, rng)
 		perigeeAltitudeKM, apogeeAltitudeKM := orbitAltitudeRangeKM(elements)
 
-		if perigeeAltitudeKM < 399 || perigeeAltitudeKM > 1201 {
+		if perigeeAltitudeKM < syntheticLEOMinAltitudeKM || perigeeAltitudeKM > syntheticLEOMaxAltitudeKM {
 			t.Fatalf("perigee altitude = %f", perigeeAltitudeKM)
 		}
-		if apogeeAltitudeKM < perigeeAltitudeKM || apogeeAltitudeKM > 1510 {
+		if apogeeAltitudeKM < perigeeAltitudeKM || apogeeAltitudeKM > syntheticLEOMaxAltitudeKM {
 			t.Fatalf("apogee altitude = %f, perigee = %f", apogeeAltitudeKM, perigeeAltitudeKM)
 		}
 		if elements.eccentricity <= 0 || elements.eccentricity > syntheticLEOMaxEccentricity+0.00000001 {
@@ -134,6 +139,47 @@ func TestRandomLEOElementsStayInReasonableRange(t *testing.T) {
 		}
 		if elements.meanMotionRevDay < 13 || elements.meanMotionRevDay > 16 {
 			t.Fatalf("mean motion = %f", elements.meanMotionRevDay)
+		}
+	}
+}
+
+func TestBuildCatalogLEOSamplerUsesCatalogAnchors(t *testing.T) {
+	objects, err := readTLEs(strings.NewReader(issTLE + "\n" + issCopyTLE + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sampler, err := buildCatalogLEOSampler(objects)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sampler.anchors) != 2 {
+		t.Fatalf("got %d anchors, want 2", len(sampler.anchors))
+	}
+
+	anchor, err := sampler.selectAnchor(25544, rand.New(rand.NewSource(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if objects[anchor.objectIndex].norad != 25544 {
+		t.Fatalf("selected NORAD %d, want 25544", objects[anchor.objectIndex].norad)
+	}
+}
+
+func TestPerturbOrbitElementsUsesAltitudeSurface(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	elements := orbitElementsFromAltitudeRange(550, 560, 53, 10, 20, 30)
+	for i := 0; i < 1000; i++ {
+		perturbed := perturbOrbitElements(elements, rng)
+		perigeeAltitudeKM, apogeeAltitudeKM := orbitAltitudeRangeKM(perturbed)
+		if perigeeAltitudeKM < syntheticLEOMinAltitudeKM || apogeeAltitudeKM > syntheticLEOMaxAltitudeKM {
+			t.Fatalf("altitude range = %f, %f", perigeeAltitudeKM, apogeeAltitudeKM)
+		}
+		if apogeeAltitudeKM < perigeeAltitudeKM {
+			t.Fatalf("apogee altitude = %f, perigee = %f", apogeeAltitudeKM, perigeeAltitudeKM)
+		}
+		if perturbed.eccentricity <= 0 || perturbed.eccentricity > syntheticLEOMaxEccentricity+0.00000001 {
+			t.Fatalf("eccentricity = %f", perturbed.eccentricity)
 		}
 	}
 }
@@ -163,7 +209,7 @@ func TestRunCommandReportsClosestApproach(t *testing.T) {
 	for _, want := range []string{
 		"Sampled orbit: ISS (ZARYA)",
 		"Tracked objects: 2",
-		"Close approach threshold km: 100.000",
+		"Close approach threshold km: 1000.000",
 		"Closest approaches within threshold: 1",
 		"ISS COPY",
 	} {
@@ -282,7 +328,7 @@ func TestRunCommandWithS2IndexReportsIndexedObjective(t *testing.T) {
 		"-start", "2020-12-14T00:00:00Z",
 		"-seed", "1",
 		"--climb", "2",
-		"--s2-index", "7",
+		"--s2-index", "6",
 	}, &stdout, io.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -290,9 +336,9 @@ func TestRunCommandWithS2IndexReportsIndexedObjective(t *testing.T) {
 
 	output := stdout.String()
 	for _, want := range []string{
-		"S2 index level: 7",
-		"Initial filled top-2 average km: 50.000",
-		"Final filled top-2 average km: 50.000",
+		"S2 index level: 6",
+		"Initial filled top-2 average km: 500.000",
+		"Final filled top-2 average km: 500.000",
 		"Closest approaches within threshold: 1",
 	} {
 		if !strings.Contains(output, want) {
@@ -320,7 +366,7 @@ func TestS2IndexRequiresClimb(t *testing.T) {
 
 	err := runCommand([]string{
 		"-tle", path,
-		"--s2-index", "7",
+		"--s2-index", "6",
 	}, io.Discard, io.Discard)
 	if err == nil {
 		t.Fatal("expected error")

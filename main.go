@@ -78,6 +78,18 @@ type indexedPosition struct {
 	position    sgp4go.Vect
 }
 
+type catalogLEOSampler struct {
+	objects []object
+	anchors []catalogLEOAnchor
+}
+
+type catalogLEOAnchor struct {
+	objectIndex       int
+	perigeeAltitudeKM float64
+	apogeeAltitudeKM  float64
+	inclinationDeg    float64
+}
+
 type runOptions struct {
 	duration        time.Duration
 	step            time.Duration
@@ -90,6 +102,7 @@ type runOptions struct {
 	start           time.Time
 	tui             bool
 	randomLEO       bool
+	leoSampler      *catalogLEOSampler
 }
 
 type tuiState struct {
@@ -120,6 +133,9 @@ const (
 	wgs84EquatorialRadiusKM          = 6378.137
 	earthGravitationalParameterKM3S2 = 398600.4418
 	secondsPerDay                    = 86400.0
+	syntheticLEOMinAltitudeKM        = 300.0
+	syntheticLEOMaxAltitudeKM        = 2000.0
+	syntheticLEOMinAltitudeGapKM     = 1.0
 	syntheticLEOMaxEccentricity      = 0.02
 	tuiMetricHistoryLimit            = 10
 	tuiBarWidth                      = 50
@@ -165,7 +181,7 @@ func runCommand(args []string, stdout, stderr io.Writer) error {
 	duration := fs.Duration("duration", 2*time.Hour, "propagation duration")
 	step := fs.Duration("step", time.Second, "propagation time step")
 	top := fs.Int("top", 10, "number of closest approaches to report")
-	closeApproachText := fs.String("close-approach", "100km", "maximum close-approach distance to score and report")
+	closeApproachText := fs.String("close-approach", "1000km", "maximum close-approach distance to score and report")
 	seed := fs.Int64("seed", time.Now().UnixNano(), "random seed for catalog sampling and generated orbits")
 	target := fs.Int("target", 0, "NORAD catalog number to evaluate, or template when -random-leo is set")
 	climbSteps := fs.Int("climb", 0, "hill-climbing steps to run before reporting")
@@ -242,6 +258,12 @@ func runCommand(args []string, stdout, stderr io.Writer) error {
 		start:           start,
 		tui:             *tui,
 		randomLEO:       *randomLEO,
+	}
+	if options.randomLEO {
+		options.leoSampler, err = buildCatalogLEOSampler(objects)
+		if err != nil {
+			return err
+		}
 	}
 
 	times := sampleTimes(options.start, options.duration, options.step)
@@ -426,7 +448,7 @@ func selectObject(objects []object, target int, seed int64) (object, int, error)
 
 func selectRunObject(objects []object, options runOptions, iteration int, rng *rand.Rand) (object, int, error) {
 	if options.randomLEO {
-		return generateRandomLEOObject(objects, options.target, rng)
+		return generateRandomLEOObject(options.leoSampler, options.target, rng)
 	}
 	if iteration == 1 && options.target > 0 {
 		return selectObject(objects, options.target, 0)
@@ -436,13 +458,64 @@ func selectRunObject(objects []object, options runOptions, iteration int, rng *r
 	return objects[index], index, nil
 }
 
-func generateRandomLEOObject(objects []object, target int, rng *rand.Rand) (object, int, error) {
-	template, _, err := selectTemplateObject(objects, target, rng)
+func buildCatalogLEOSampler(objects []object) (*catalogLEOSampler, error) {
+	anchors := catalogLEOAnchors(objects, syntheticLEOMaxEccentricity)
+	if len(anchors) == 0 {
+		anchors = catalogLEOAnchors(objects, math.Inf(1))
+	}
+	if len(anchors) == 0 {
+		return nil, errors.New("no catalog objects fit the LEO sampler altitude range")
+	}
+
+	return &catalogLEOSampler{
+		objects: objects,
+		anchors: anchors,
+	}, nil
+}
+
+func catalogLEOAnchors(objects []object, maxEccentricity float64) []catalogLEOAnchor {
+	anchors := make([]catalogLEOAnchor, 0, len(objects))
+	for i, obj := range objects {
+		anchor, ok := catalogLEOAnchorForObject(i, obj, maxEccentricity)
+		if ok {
+			anchors = append(anchors, anchor)
+		}
+	}
+	return anchors
+}
+
+func catalogLEOAnchorForObject(index int, obj object, maxEccentricity float64) (catalogLEOAnchor, bool) {
+	perigeeAltitudeKM, apogeeAltitudeKM := orbitAltitudeRangeKM(obj.elements)
+	if invalidFloat(perigeeAltitudeKM) || invalidFloat(apogeeAltitudeKM) {
+		return catalogLEOAnchor{}, false
+	}
+	if perigeeAltitudeKM < syntheticLEOMinAltitudeKM || apogeeAltitudeKM > syntheticLEOMaxAltitudeKM {
+		return catalogLEOAnchor{}, false
+	}
+	if apogeeAltitudeKM < perigeeAltitudeKM || obj.elements.eccentricity > maxEccentricity {
+		return catalogLEOAnchor{}, false
+	}
+
+	return catalogLEOAnchor{
+		objectIndex:       index,
+		perigeeAltitudeKM: perigeeAltitudeKM,
+		apogeeAltitudeKM:  apogeeAltitudeKM,
+		inclinationDeg:    obj.elements.inclinationDeg,
+	}, true
+}
+
+func generateRandomLEOObject(sampler *catalogLEOSampler, target int, rng *rand.Rand) (object, int, error) {
+	if sampler == nil {
+		return object{}, 0, errors.New("missing LEO sampler")
+	}
+
+	anchor, err := sampler.selectAnchor(target, rng)
 	if err != nil {
 		return object{}, 0, err
 	}
+	template := sampler.objects[anchor.objectIndex]
 
-	generated, err := objectWithElements(template, randomLEOElements(rng))
+	generated, err := objectWithElements(template, randomCatalogLEOElements(anchor, rng))
 	if err != nil {
 		return object{}, 0, fmt.Errorf("create random LEO orbit: %w", err)
 	}
@@ -453,13 +526,26 @@ func generateRandomLEOObject(objects []object, target int, rng *rand.Rand) (obje
 	return generated, noCatalogObjectIndex, nil
 }
 
-func selectTemplateObject(objects []object, target int, rng *rand.Rand) (object, int, error) {
+func (sampler *catalogLEOSampler) selectAnchor(target int, rng *rand.Rand) (catalogLEOAnchor, error) {
 	if target > 0 {
-		return selectObject(objects, target, 0)
+		for _, anchor := range sampler.anchors {
+			if sampler.objects[anchor.objectIndex].norad == target {
+				return anchor, nil
+			}
+		}
+		for i, obj := range sampler.objects {
+			if obj.norad != target {
+				continue
+			}
+			anchor, ok := catalogLEOAnchorForObject(i, obj, math.Inf(1))
+			if ok {
+				return anchor, nil
+			}
+		}
+		return catalogLEOAnchor{}, fmt.Errorf("target NORAD catalog number %d is not available as a LEO sampling anchor", target)
 	}
 
-	index := rng.Intn(len(objects))
-	return objects[index], index, nil
+	return sampler.anchors[rng.Intn(len(sampler.anchors))], nil
 }
 
 func evaluateRun(objects []object, sampled object, sampledIndex int, times []time.Time, seed int64, climbSteps, objectiveCount int, s2Index *s2TickIndex, closeApproachKM float64) (orbitEvaluation, *climbSummary, error) {
@@ -902,71 +988,106 @@ func climbOrbit(initial orbitEvaluation, seed int64, steps int, evaluateCandidat
 }
 
 func perturbOrbitElements(elements orbitElements, rng *rand.Rand) orbitElements {
-	elements.inclinationDeg = clamp(elements.inclinationDeg+rng.NormFloat64()*0.02, 0.001, 179.999)
-	elements.raanDeg = normalizeDegrees(elements.raanDeg + rng.NormFloat64()*0.05)
-	elements.eccentricity = clamp(elements.eccentricity+rng.NormFloat64()*0.00001, 0.0000001, 0.25)
-	elements.argPerigeeDeg = normalizeDegrees(elements.argPerigeeDeg + rng.NormFloat64()*0.05)
-	elements.meanAnomalyDeg = normalizeDegrees(elements.meanAnomalyDeg + rng.NormFloat64()*0.10)
-	elements.meanMotionRevDay = clamp(elements.meanMotionRevDay+rng.NormFloat64()*0.0002, 1, 18)
-	return elements
+	perigeeAltitudeKM, apogeeAltitudeKM := orbitAltitudeRangeKM(elements)
+	if invalidFloat(perigeeAltitudeKM) || invalidFloat(apogeeAltitudeKM) || apogeeAltitudeKM < perigeeAltitudeKM {
+		return elements
+	}
+
+	inclinationDeg := elements.inclinationDeg
+	raanDeg := elements.raanDeg
+	argPerigeeDeg := elements.argPerigeeDeg
+	meanAnomalyDeg := elements.meanAnomalyDeg
+
+	switch r := rng.Float64(); {
+	case r < 0.45:
+		raanDeg += rng.NormFloat64() * 2
+		argPerigeeDeg += rng.NormFloat64() * 5
+		meanAnomalyDeg += rng.NormFloat64() * 10
+	case r < 0.85:
+		perigeeAltitudeKM += rng.NormFloat64() * 5
+		apogeeAltitudeKM += rng.NormFloat64() * 5
+		inclinationDeg += rng.NormFloat64() * 0.15
+		raanDeg += rng.NormFloat64() * 2
+		argPerigeeDeg += rng.NormFloat64() * 5
+		meanAnomalyDeg += rng.NormFloat64() * 10
+	case r < 0.97:
+		perigeeAltitudeKM += rng.NormFloat64() * 25
+		apogeeAltitudeKM += rng.NormFloat64() * 25
+		inclinationDeg += rng.NormFloat64() * 0.75
+		raanDeg += rng.NormFloat64() * 10
+		argPerigeeDeg += rng.NormFloat64() * 20
+		meanAnomalyDeg += rng.NormFloat64() * 30
+	default:
+		raanDeg = randomDegrees(rng)
+		argPerigeeDeg = randomDegrees(rng)
+		meanAnomalyDeg = randomDegrees(rng)
+	}
+
+	return orbitElementsFromAltitudeRange(
+		perigeeAltitudeKM,
+		apogeeAltitudeKM,
+		inclinationDeg,
+		raanDeg,
+		argPerigeeDeg,
+		meanAnomalyDeg,
+	)
 }
 
-func randomLEOElements(rng *rand.Rand) orbitElements {
-	perigeeAltitudeKM := randomLEOPerigeeAltitudeKM(rng)
-	apogeeAltitudeKM := perigeeAltitudeKM + randomLEOApogeeDeltaKM(rng)
-	maxApogeeAltitudeKM := maxApogeeAltitudeForEccentricity(perigeeAltitudeKM, syntheticLEOMaxEccentricity)
-	apogeeAltitudeKM = min(apogeeAltitudeKM, maxApogeeAltitudeKM)
+func randomCatalogLEOElements(anchor catalogLEOAnchor, rng *rand.Rand) orbitElements {
+	altitudeSigmaKM := 25.0
+	inclinationSigmaDeg := 0.5
+	if rng.Float64() < 0.20 {
+		altitudeSigmaKM = 75
+		inclinationSigmaDeg = 2
+	}
 
+	return orbitElementsFromAltitudeRange(
+		anchor.perigeeAltitudeKM+rng.NormFloat64()*altitudeSigmaKM,
+		anchor.apogeeAltitudeKM+rng.NormFloat64()*altitudeSigmaKM,
+		anchor.inclinationDeg+rng.NormFloat64()*inclinationSigmaDeg,
+		randomDegrees(rng),
+		randomDegrees(rng),
+		randomDegrees(rng),
+	)
+}
+
+func orbitElementsFromAltitudeRange(perigeeAltitudeKM, apogeeAltitudeKM, inclinationDeg, raanDeg, argPerigeeDeg, meanAnomalyDeg float64) orbitElements {
+	perigeeAltitudeKM, apogeeAltitudeKM = normalizeAltitudeRange(perigeeAltitudeKM, apogeeAltitudeKM)
 	rp := wgs84EquatorialRadiusKM + perigeeAltitudeKM
 	ra := wgs84EquatorialRadiusKM + apogeeAltitudeKM
 	semiMajorAxisKM := (rp + ra) / 2
 	eccentricity := max((ra-rp)/(ra+rp), 0.0000001)
 
 	return orbitElements{
-		inclinationDeg:   randomLEOInclinationDeg(rng),
-		raanDeg:          randomDegrees(rng),
+		inclinationDeg:   clamp(inclinationDeg, 0.001, 179.999),
+		raanDeg:          normalizeDegrees(raanDeg),
 		eccentricity:     eccentricity,
-		argPerigeeDeg:    randomDegrees(rng),
-		meanAnomalyDeg:   randomDegrees(rng),
+		argPerigeeDeg:    normalizeDegrees(argPerigeeDeg),
+		meanAnomalyDeg:   normalizeDegrees(meanAnomalyDeg),
 		meanMotionRevDay: meanMotionRevDay(semiMajorAxisKM),
 	}
 }
 
-func randomLEOPerigeeAltitudeKM(rng *rand.Rand) float64 {
-	switch r := rng.Float64(); {
-	case r < 0.70:
-		return 500 + rng.Float64()*100
-	case r < 0.95:
-		return 400 + rng.Float64()*400
-	default:
-		return 800 + rng.Float64()*400
+func normalizeAltitudeRange(perigeeAltitudeKM, apogeeAltitudeKM float64) (float64, float64) {
+	if apogeeAltitudeKM < perigeeAltitudeKM {
+		perigeeAltitudeKM, apogeeAltitudeKM = apogeeAltitudeKM, perigeeAltitudeKM
 	}
-}
 
-func randomLEOApogeeDeltaKM(rng *rand.Rand) float64 {
-	switch r := rng.Float64(); {
-	case r < 0.85:
-		return 1 + rng.Float64()*49
-	case r < 0.98:
-		return 50 + rng.Float64()*250
-	default:
-		return 300 + rng.Float64()*500
-	}
-}
-
-func randomLEOInclinationDeg(rng *rand.Rand) float64 {
-	switch r := rng.Float64(); {
-	case r < 0.40:
-		return clamp(53+rng.NormFloat64()*1.5, 0.001, 179.999)
-	case r < 0.55:
-		return clamp(43+rng.NormFloat64()*1.5, 0.001, 179.999)
-	case r < 0.70:
-		return clamp(70+rng.NormFloat64()*2, 0.001, 179.999)
-	case r < 0.85:
-		return clamp(97.5+rng.NormFloat64(), 0.001, 179.999)
-	default:
-		return 30 + rng.Float64()*70
-	}
+	perigeeAltitudeKM = clamp(
+		perigeeAltitudeKM,
+		syntheticLEOMinAltitudeKM,
+		syntheticLEOMaxAltitudeKM-syntheticLEOMinAltitudeGapKM,
+	)
+	maxApogeeAltitudeKM := min(
+		syntheticLEOMaxAltitudeKM,
+		maxApogeeAltitudeForEccentricity(perigeeAltitudeKM, syntheticLEOMaxEccentricity),
+	)
+	apogeeAltitudeKM = clamp(
+		apogeeAltitudeKM,
+		perigeeAltitudeKM+syntheticLEOMinAltitudeGapKM,
+		maxApogeeAltitudeKM,
+	)
+	return perigeeAltitudeKM, apogeeAltitudeKM
 }
 
 func maxApogeeAltitudeForEccentricity(perigeeAltitudeKM, maxEccentricity float64) float64 {
@@ -1095,6 +1216,10 @@ func distanceKM(a, b sgp4go.Vect) float64 {
 	y := a.Y - b.Y
 	z := a.Z - b.Z
 	return math.Sqrt(x*x + y*y + z*z)
+}
+
+func invalidFloat(value float64) bool {
+	return math.IsNaN(value) || math.IsInf(value, 0)
 }
 
 func clamp(value, low, high float64) float64 {
