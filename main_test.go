@@ -18,6 +18,10 @@ const issTLE = `ISS (ZARYA)
 const noNameTLE = `1 43013U 17073A   20349.42821161  .00000132  00000-0  00000+0 0  9994
 2 43013  97.4351  62.1413 0011521 280.8454  79.1485 15.24006548171127`
 
+const issCopyTLE = `ISS COPY
+1 25544U 98067A   20349.28181795  .00001103  00000-0  27992-4 0  9997
+2 25544  51.6443 177.3570 0001731 128.2351  43.6939 15.49184106259930`
+
 func TestReadTLEs(t *testing.T) {
 	objects, err := readTLEs(strings.NewReader(issTLE + "\n" + noNameTLE + "\n"))
 	if err != nil {
@@ -54,10 +58,29 @@ func TestSampleTimesIncludesEndWhenAligned(t *testing.T) {
 	}
 }
 
+func TestParseDistanceKM(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  float64
+	}{
+		{input: "100km", want: 100},
+		{input: "100 km", want: 100},
+		{input: "12.5", want: 12.5},
+	} {
+		got, err := parseDistanceKM(tc.input)
+		if err != nil {
+			t.Fatalf("parseDistanceKM(%q): %v", tc.input, err)
+		}
+		if got != tc.want {
+			t.Fatalf("parseDistanceKM(%q) = %f, want %f", tc.input, got, tc.want)
+		}
+	}
+}
+
 func TestRunCommandReportsClosestApproach(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sample.tle")
-	if err := os.WriteFile(path, []byte(issTLE+"\n"+noNameTLE+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(issTLE+"\n"+issCopyTLE+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -78,8 +101,10 @@ func TestRunCommandReportsClosestApproach(t *testing.T) {
 	output := stdout.String()
 	for _, want := range []string{
 		"Sampled orbit: ISS (ZARYA)",
-		"Closest approaches: 1",
-		"NORAD 43013",
+		"Tracked objects: 2",
+		"Close approach threshold km: 100.000",
+		"Closest approaches within threshold: 1",
+		"ISS COPY",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("output missing %q:\n%s", want, output)
@@ -90,7 +115,7 @@ func TestRunCommandReportsClosestApproach(t *testing.T) {
 func TestRunCommandWithClimbReportsFinalOrbit(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sample.tle")
-	if err := os.WriteFile(path, []byte(issTLE+"\n"+noNameTLE+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(issTLE+"\n"+issCopyTLE+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -114,12 +139,75 @@ func TestRunCommandWithClimbReportsFinalOrbit(t *testing.T) {
 		"Initial orbit: ISS (ZARYA)",
 		"Final orbit: ISS (ZARYA)",
 		"Climb steps: 2",
-		"Initial top-10 average km:",
+		"Initial close-approach average km:",
 		"Final orbit elements:",
-		"Closest approaches: 1",
+		"Closest approaches within threshold: 1",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("output missing %q:\n%s", want, output)
 		}
+	}
+}
+
+func TestRunCommandWithS2IndexReportsIndexedObjective(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sample.tle")
+	if err := os.WriteFile(path, []byte(issTLE+"\n"+issCopyTLE+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout bytes.Buffer
+	err := runCommand([]string{
+		"-tle", path,
+		"-duration", "2s",
+		"-step", "1s",
+		"-top", "1",
+		"-target", "25544",
+		"-start", "2020-12-14T00:00:00Z",
+		"-seed", "1",
+		"--climb", "2",
+		"--s2-index", "7",
+	}, &stdout, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	output := stdout.String()
+	for _, want := range []string{
+		"S2 index level: 7",
+		"Initial close-approach average km: 0.000",
+		"Final close-approach average km: 0.000",
+		"Closest approaches within threshold: 1",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q:\n%s", want, output)
+		}
+	}
+	for _, reject := range []string{
+		"exact close-approach average",
+		"indexed close-approach average",
+	} {
+		if strings.Contains(output, reject) {
+			t.Fatalf("output contains %q:\n%s", reject, output)
+		}
+	}
+}
+
+func TestS2IndexRequiresClimb(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sample.tle")
+	if err := os.WriteFile(path, []byte(issTLE+"\n"+issCopyTLE+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runCommand([]string{
+		"-tle", path,
+		"--s2-index", "7",
+	}, io.Discard, io.Discard)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if !strings.Contains(err.Error(), "-s2-index requires -climb") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

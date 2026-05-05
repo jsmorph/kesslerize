@@ -15,6 +15,8 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/golang/geo/s1"
+	"github.com/golang/geo/s2"
 	sgp4go "github.com/morphism/sgp4go"
 )
 
@@ -56,9 +58,28 @@ type climbSummary struct {
 	initialScoreKM float64
 	finalScoreKM   float64
 	initialOrbit   object
+	usedS2Index    bool
+	s2IndexLevel   int
 }
 
-const climbObjectiveCount = 10
+type s2TickIndex struct {
+	objects  []object
+	level    int
+	ticks    []map[s2.CellID][]indexedPosition
+	skipped  int
+	firstErr error
+}
+
+type indexedPosition struct {
+	objectIndex int
+	position    sgp4go.Vect
+}
+
+const (
+	climbObjectiveCount = 10
+	disabledS2Index     = -1
+	earthRadiusKM       = 6371.0
+)
 
 func main() {
 	if err := runCLI(os.Args[1:], os.Stdout, os.Stderr); err != nil {
@@ -100,9 +121,11 @@ func runCommand(args []string, stdout, stderr io.Writer) error {
 	duration := fs.Duration("duration", 2*time.Hour, "propagation duration")
 	step := fs.Duration("step", time.Second, "propagation time step")
 	top := fs.Int("top", 10, "number of closest approaches to report")
+	closeApproachText := fs.String("close-approach", "100km", "maximum close-approach distance to score and report")
 	seed := fs.Int64("seed", time.Now().UnixNano(), "random seed for catalog sampling")
 	target := fs.Int("target", 0, "NORAD catalog number to evaluate instead of sampling")
 	climbSteps := fs.Int("climb", 0, "hill-climbing steps to run before reporting")
+	s2IndexLevel := fs.Int("s2-index", disabledS2Index, "S2 cell level to use for hill-climbing index")
 	startText := fs.String("start", "", "UTC start time in RFC3339 format")
 
 	fs.Usage = func() {
@@ -127,8 +150,21 @@ func runCommand(args []string, stdout, stderr io.Writer) error {
 	if *top <= 0 {
 		return errors.New("-top must be greater than zero")
 	}
+	closeApproachKM, err := parseDistanceKM(*closeApproachText)
+	if err != nil {
+		return fmt.Errorf("parse -close-approach: %w", err)
+	}
+	if closeApproachKM <= 0 {
+		return errors.New("-close-approach must be greater than zero")
+	}
 	if *climbSteps < 0 {
 		return errors.New("-climb must be greater than or equal to zero")
+	}
+	if *s2IndexLevel != disabledS2Index && (*s2IndexLevel < 0 || *s2IndexLevel > s2.MaxLevel) {
+		return fmt.Errorf("-s2-index must be between 0 and %d", s2.MaxLevel)
+	}
+	if *s2IndexLevel != disabledS2Index && *climbSteps == 0 {
+		return errors.New("-s2-index requires -climb greater than zero")
 	}
 
 	start := time.Now().UTC()
@@ -154,13 +190,13 @@ func runCommand(args []string, stdout, stderr io.Writer) error {
 	}
 
 	times := sampleTimes(start, *duration, *step)
-	evaluation, summary, err := evaluateRun(objects, sampled, sampledIndex, times, *seed, *climbSteps)
+	evaluation, summary, err := evaluateRun(objects, sampled, sampledIndex, times, *seed, *climbSteps, *s2IndexLevel, closeApproachKM)
 	if err != nil {
 		return err
 	}
 
 	reportCount := min(*top, len(evaluation.approaches))
-	return printRunReport(stdout, evaluation, summary, len(objects), start, *duration, *step, *seed, reportCount, evaluation.approaches[:reportCount])
+	return printRunReport(stdout, evaluation, summary, len(objects), closeApproachKM, start, *duration, *step, *seed, reportCount, evaluation.approaches[:reportCount])
 }
 
 func readTLEFile(path string) ([]object, error) {
@@ -288,6 +324,16 @@ func parseImpliedDecimal(s string, start, end int) (float64, error) {
 	return strconv.ParseFloat("0."+strings.TrimSpace(s[start:end]), 64)
 }
 
+func parseDistanceKM(value string) (float64, error) {
+	value = strings.TrimSpace(strings.ToLower(value))
+	value = strings.TrimSuffix(value, "km")
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, errors.New("empty distance")
+	}
+	return strconv.ParseFloat(value, 64)
+}
+
 func selectObject(objects []object, target int, seed int64) (object, int, error) {
 	if target > 0 {
 		for i, obj := range objects {
@@ -303,8 +349,12 @@ func selectObject(objects []object, target int, seed int64) (object, int, error)
 	return objects[index], index, nil
 }
 
-func evaluateRun(objects []object, sampled object, sampledIndex int, times []time.Time, seed int64, climbSteps int) (orbitEvaluation, *climbSummary, error) {
-	initial, err := evaluateOrbit(objects, sampled, sampledIndex, times, climbObjectiveCount)
+func evaluateRun(objects []object, sampled object, sampledIndex int, times []time.Time, seed int64, climbSteps, s2IndexLevel int, closeApproachKM float64) (orbitEvaluation, *climbSummary, error) {
+	if s2IndexLevel != disabledS2Index {
+		return evaluateRunWithS2Index(objects, sampled, sampledIndex, times, seed, climbSteps, s2IndexLevel, closeApproachKM)
+	}
+
+	initial, err := evaluateOrbit(objects, sampled, sampledIndex, times, climbObjectiveCount, closeApproachKM)
 	if err != nil {
 		return orbitEvaluation{}, nil, err
 	}
@@ -312,15 +362,40 @@ func evaluateRun(objects []object, sampled object, sampledIndex int, times []tim
 		return initial, nil, nil
 	}
 
-	final, summary, err := climbOrbit(objects, sampledIndex, initial, times, seed, climbSteps)
+	final, summary, err := climbOrbit(initial, seed, climbSteps, func(candidate object) (orbitEvaluation, error) {
+		return evaluateOrbit(objects, candidate, sampledIndex, times, climbObjectiveCount, closeApproachKM)
+	})
 	if err != nil {
 		return orbitEvaluation{}, nil, err
 	}
 	return final, summary, nil
 }
 
-func evaluateOrbit(objects []object, candidate object, skipIndex int, times []time.Time, objectiveCount int) (orbitEvaluation, error) {
-	approaches, skipped, firstErr, err := findClosestApproaches(objects, candidate, skipIndex, times)
+func evaluateRunWithS2Index(objects []object, sampled object, sampledIndex int, times []time.Time, seed int64, climbSteps, s2IndexLevel int, closeApproachKM float64) (orbitEvaluation, *climbSummary, error) {
+	index, err := buildS2TickIndex(objects, sampledIndex, times, s2IndexLevel)
+	if err != nil {
+		return orbitEvaluation{}, nil, err
+	}
+
+	initialIndexed, err := evaluateOrbitWithS2Index(sampled, index, times, climbObjectiveCount, closeApproachKM)
+	if err != nil {
+		return orbitEvaluation{}, nil, err
+	}
+
+	finalIndexed, summary, err := climbOrbit(initialIndexed, seed, climbSteps, func(candidate object) (orbitEvaluation, error) {
+		return evaluateOrbitWithS2Index(candidate, index, times, climbObjectiveCount, closeApproachKM)
+	})
+	if err != nil {
+		return orbitEvaluation{}, nil, err
+	}
+
+	summary.usedS2Index = true
+	summary.s2IndexLevel = s2IndexLevel
+	return finalIndexed, summary, nil
+}
+
+func evaluateOrbit(objects []object, candidate object, skipIndex int, times []time.Time, objectiveCount int, closeApproachKM float64) (orbitEvaluation, error) {
+	approaches, skipped, firstErr, err := findClosestApproaches(objects, candidate, skipIndex, times, closeApproachKM)
 	if err != nil {
 		return orbitEvaluation{}, err
 	}
@@ -342,7 +417,136 @@ func evaluateOrbit(objects []object, candidate object, skipIndex int, times []ti
 	}, nil
 }
 
-func climbOrbit(objects []object, skipIndex int, initial orbitEvaluation, times []time.Time, seed int64, steps int) (orbitEvaluation, *climbSummary, error) {
+func buildS2TickIndex(objects []object, skipIndex int, times []time.Time, level int) (*s2TickIndex, error) {
+	index := &s2TickIndex{
+		objects: objects,
+		level:   level,
+		ticks:   make([]map[s2.CellID][]indexedPosition, len(times)),
+	}
+	for i := range index.ticks {
+		index.ticks[i] = make(map[s2.CellID][]indexedPosition)
+	}
+
+	for objectIndex, obj := range objects {
+		if objectIndex == skipIndex {
+			continue
+		}
+
+		positions := make([]sgp4go.Vect, len(times))
+		failed := false
+		for tick, t := range times {
+			eph, err := obj.tle.Prop(t)
+			if err != nil {
+				index.skipped++
+				if index.firstErr == nil {
+					index.firstErr = fmt.Errorf("propagate object %d at %s: %w", obj.norad, t.Format(time.RFC3339), err)
+				}
+				failed = true
+				break
+			}
+			positions[tick] = eph.ECI
+		}
+		if failed {
+			continue
+		}
+
+		for tick, position := range positions {
+			cell := s2CellIDForPosition(position, level)
+			index.ticks[tick][cell] = append(index.ticks[tick][cell], indexedPosition{
+				objectIndex: objectIndex,
+				position:    position,
+			})
+		}
+	}
+
+	return index, nil
+}
+
+func evaluateOrbitWithS2Index(candidate object, index *s2TickIndex, times []time.Time, objectiveCount int, closeApproachKM float64) (orbitEvaluation, error) {
+	bestByObject := make(map[int]closestApproach)
+
+	for tick, t := range times {
+		eph, err := candidate.tle.Prop(t)
+		if err != nil {
+			return orbitEvaluation{}, fmt.Errorf("propagate candidate orbit %d at %s: %w", candidate.norad, t.Format(time.RFC3339), err)
+		}
+
+		for _, indexed := range index.nearbyPositions(tick, eph.ECI, closeApproachKM) {
+			d := distanceKM(eph.ECI, indexed.position)
+			if d > closeApproachKM {
+				continue
+			}
+			best, ok := bestByObject[indexed.objectIndex]
+			if !ok || d < best.distanceKM {
+				bestByObject[indexed.objectIndex] = closestApproach{
+					object:     index.objects[indexed.objectIndex],
+					distanceKM: d,
+					at:         t,
+				}
+			}
+		}
+	}
+
+	approaches := make([]closestApproach, 0, len(bestByObject))
+	for _, approach := range bestByObject {
+		approaches = append(approaches, approach)
+	}
+	sort.Slice(approaches, func(i, j int) bool {
+		return approaches[i].distanceKM < approaches[j].distanceKM
+	})
+
+	score, err := averageClosestDistance(approaches, objectiveCount)
+	if err != nil {
+		return orbitEvaluation{}, err
+	}
+
+	return orbitEvaluation{
+		orbit:      candidate,
+		approaches: approaches,
+		skipped:    index.skipped,
+		firstErr:   index.firstErr,
+		scoreKM:    score,
+	}, nil
+}
+
+func (index *s2TickIndex) nearbyPositions(tick int, position sgp4go.Vect, closeApproachKM float64) []indexedPosition {
+	cells := closeApproachCells(position, index.level, closeApproachKM)
+	var positions []indexedPosition
+	for _, c := range cells {
+		positions = append(positions, index.ticks[tick][c]...)
+	}
+	return positions
+}
+
+func closeApproachCells(position sgp4go.Vect, level int, closeApproachKM float64) []s2.CellID {
+	angle := closeApproachAngle(closeApproachKM)
+	cap := s2.CapFromCenterAngle(s2.PointFromCoords(position.X, position.Y, position.Z), angle)
+	coverer := &s2.RegionCoverer{
+		MinLevel: level,
+		MaxLevel: level,
+		LevelMod: 1,
+		MaxCells: 1024,
+	}
+	return coverer.Covering(cap)
+}
+
+func closeApproachAngle(closeApproachKM float64) s1.Angle {
+	ratio := min(closeApproachKM/(2*earthRadiusKM), 1)
+	return s1.Angle(2*math.Asin(ratio)) * s1.Radian
+}
+
+func s2CellIDForPosition(position sgp4go.Vect, level int) s2.CellID {
+	lat, lng := sphericalLatLngDegrees(position)
+	return s2.CellIDFromLatLng(s2.LatLngFromDegrees(lat, lng)).Parent(level)
+}
+
+func sphericalLatLngDegrees(position sgp4go.Vect) (float64, float64) {
+	lat := math.Atan2(position.Z, math.Hypot(position.X, position.Y)) * 180 / math.Pi
+	lng := math.Atan2(position.Y, position.X) * 180 / math.Pi
+	return lat, lng
+}
+
+func climbOrbit(initial orbitEvaluation, seed int64, steps int, evaluateCandidate func(object) (orbitEvaluation, error)) (orbitEvaluation, *climbSummary, error) {
 	rng := rand.New(rand.NewSource(seed + 1))
 	best := initial
 	accepted := 0
@@ -354,7 +558,7 @@ func climbOrbit(objects []object, skipIndex int, initial orbitEvaluation, times 
 			return orbitEvaluation{}, nil, fmt.Errorf("create climb candidate at step %d: %w", step+1, err)
 		}
 
-		evaluation, err := evaluateOrbit(objects, candidate, skipIndex, times, climbObjectiveCount)
+		evaluation, err := evaluateCandidate(candidate)
 		if err != nil {
 			return orbitEvaluation{}, nil, fmt.Errorf("evaluate climb candidate at step %d: %w", step+1, err)
 		}
@@ -414,7 +618,7 @@ func objectWithElements(base object, elements orbitElements) (object, error) {
 func averageClosestDistance(approaches []closestApproach, count int) (float64, error) {
 	n := min(count, len(approaches))
 	if n == 0 {
-		return 0, errors.New("no valid closest approaches to score")
+		return math.Inf(1), nil
 	}
 
 	total := 0.0
@@ -424,7 +628,7 @@ func averageClosestDistance(approaches []closestApproach, count int) (float64, e
 	return total / float64(n), nil
 }
 
-func findClosestApproaches(objects []object, candidate object, skipIndex int, times []time.Time) ([]closestApproach, int, error, error) {
+func findClosestApproaches(objects []object, candidate object, skipIndex int, times []time.Time, closeApproachKM float64) ([]closestApproach, int, error, error) {
 	sampledPositions := make([]sgp4go.Vect, len(times))
 
 	for i, t := range times {
@@ -463,6 +667,9 @@ func findClosestApproaches(objects []object, candidate object, skipIndex int, ti
 			}
 		}
 		if failed {
+			continue
+		}
+		if bestDistance > closeApproachKM {
 			continue
 		}
 
@@ -512,7 +719,7 @@ func nonzeroDegrees(value float64) float64 {
 	return value
 }
 
-func printRunReport(w io.Writer, evaluation orbitEvaluation, summary *climbSummary, catalogCount int, start time.Time, duration, step time.Duration, seed int64, reportCount int, approaches []closestApproach) error {
+func printRunReport(w io.Writer, evaluation orbitEvaluation, summary *climbSummary, catalogCount int, closeApproachKM float64, start time.Time, duration, step time.Duration, seed int64, reportCount int, approaches []closestApproach) error {
 	var report strings.Builder
 	if summary == nil {
 		fmt.Fprintf(&report, "Sampled orbit: %s\n", evaluation.orbit.name)
@@ -522,8 +729,10 @@ func printRunReport(w io.Writer, evaluation orbitEvaluation, summary *climbSumma
 	}
 	fmt.Fprintf(&report, "NORAD: %d\n", evaluation.orbit.norad)
 	fmt.Fprintf(&report, "Catalog objects: %d\n", catalogCount)
+	fmt.Fprintf(&report, "Tracked objects: %d\n", trackedObjectCount(catalogCount, evaluation.skipped))
 	fmt.Fprintf(&report, "Compared objects: %d\n", len(evaluation.approaches))
 	fmt.Fprintf(&report, "Skipped objects: %d\n", evaluation.skipped)
+	fmt.Fprintf(&report, "Close approach threshold km: %.3f\n", closeApproachKM)
 	fmt.Fprintf(&report, "Start: %s\n", start.Format(time.RFC3339))
 	fmt.Fprintf(&report, "Duration: %s\n", duration)
 	fmt.Fprintf(&report, "Step: %s\n", step)
@@ -531,15 +740,18 @@ func printRunReport(w io.Writer, evaluation orbitEvaluation, summary *climbSumma
 	if summary != nil {
 		fmt.Fprintf(&report, "Climb steps: %d\n", summary.steps)
 		fmt.Fprintf(&report, "Accepted climb steps: %d\n", summary.accepted)
-		fmt.Fprintf(&report, "Initial top-10 average km: %.3f\n", summary.initialScoreKM)
-		fmt.Fprintf(&report, "Final top-10 average km: %.3f\n", summary.finalScoreKM)
+		if summary.usedS2Index {
+			fmt.Fprintf(&report, "S2 index level: %d\n", summary.s2IndexLevel)
+		}
+		fmt.Fprintf(&report, "Initial close-approach average km: %s\n", formatScoreKM(summary.initialScoreKM))
+		fmt.Fprintf(&report, "Final close-approach average km: %s\n", formatScoreKM(summary.finalScoreKM))
 		printOrbitElements(&report, evaluation.orbit.elements)
 	}
 	if evaluation.firstErr != nil {
 		fmt.Fprintf(&report, "First skipped-object error: %v\n", evaluation.firstErr)
 	}
 	fmt.Fprintln(&report)
-	fmt.Fprintf(&report, "Closest approaches: %d\n", reportCount)
+	fmt.Fprintf(&report, "Closest approaches within threshold: %d\n", reportCount)
 
 	tw := tabwriter.NewWriter(&report, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "Rank\tDistance km\tTime UTC\tNORAD\tName")
@@ -561,6 +773,17 @@ func printRunReport(w io.Writer, evaluation orbitEvaluation, summary *climbSumma
 		return fmt.Errorf("write report: %w", err)
 	}
 	return nil
+}
+
+func trackedObjectCount(catalogCount, skipped int) int {
+	return max(catalogCount-skipped, 0)
+}
+
+func formatScoreKM(score float64) string {
+	if math.IsInf(score, 1) {
+		return "none"
+	}
+	return fmt.Sprintf("%.3f", score)
 }
 
 func printOrbitElements(w io.Writer, elements orbitElements) {
