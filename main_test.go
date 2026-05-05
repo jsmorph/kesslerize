@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,23 @@ const noNameTLE = `1 43013U 17073A   20349.42821161  .00000132  00000-0  00000+0
 const issCopyTLE = `ISS COPY
 1 25544U 98067A   20349.28181795  .00001103  00000-0  27992-4 0  9997
 2 25544  51.6443 177.3570 0001731 128.2351  43.6939 15.49184106259930`
+
+type cancelOnRenderWriter struct {
+	bytes.Buffer
+	cancel context.CancelFunc
+}
+
+func (w *cancelOnRenderWriter) Write(p []byte) (int, error) {
+	n, err := w.Buffer.Write(p)
+	if strings.Contains(string(p), "Kesslerize TUI") {
+		w.cancel()
+	}
+	return n, err
+}
+
+func (w *cancelOnRenderWriter) WriteString(s string) (int, error) {
+	return w.Write([]byte(s))
+}
 
 func TestReadTLEs(t *testing.T) {
 	objects, err := readTLEs(strings.NewReader(issTLE + "\n" + noNameTLE + "\n"))
@@ -96,6 +114,30 @@ func TestFilledAverageClosestDistanceUsesThresholdForMissingSlots(t *testing.T) 
 	}
 }
 
+func TestRandomLEOElementsStayInReasonableRange(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	for i := 0; i < 1000; i++ {
+		elements := randomLEOElements(rng)
+		perigeeAltitudeKM, apogeeAltitudeKM := orbitAltitudeRangeKM(elements)
+
+		if perigeeAltitudeKM < 399 || perigeeAltitudeKM > 1201 {
+			t.Fatalf("perigee altitude = %f", perigeeAltitudeKM)
+		}
+		if apogeeAltitudeKM < perigeeAltitudeKM || apogeeAltitudeKM > 1510 {
+			t.Fatalf("apogee altitude = %f, perigee = %f", apogeeAltitudeKM, perigeeAltitudeKM)
+		}
+		if elements.eccentricity <= 0 || elements.eccentricity > syntheticLEOMaxEccentricity+0.00000001 {
+			t.Fatalf("eccentricity = %f", elements.eccentricity)
+		}
+		if elements.inclinationDeg <= 0 || elements.inclinationDeg >= 180 {
+			t.Fatalf("inclination = %f", elements.inclinationDeg)
+		}
+		if elements.meanMotionRevDay < 13 || elements.meanMotionRevDay > 16 {
+			t.Fatalf("mean motion = %f", elements.meanMotionRevDay)
+		}
+	}
+}
+
 func TestRunCommandReportsClosestApproach(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "sample.tle")
@@ -128,6 +170,61 @@ func TestRunCommandReportsClosestApproach(t *testing.T) {
 		if !strings.Contains(output, want) {
 			t.Fatalf("output missing %q:\n%s", want, output)
 		}
+	}
+}
+
+func TestRunCommandWithRandomLEOReportsGeneratedElements(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sample.tle")
+	if err := os.WriteFile(path, []byte(issTLE+"\n"+issCopyTLE+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout bytes.Buffer
+	err := runCommand([]string{
+		"-tle", path,
+		"-duration", "2s",
+		"-step", "1s",
+		"-top", "1",
+		"-random-leo",
+		"-start", "2020-12-14T00:00:00Z",
+		"-seed", "1",
+	}, &stdout, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	output := stdout.String()
+	for _, want := range []string{
+		"Generated orbit: Random LEO orbit from",
+		"NORAD: synthetic",
+		"Orbit elements:",
+		"Perigee altitude km:",
+		"Apogee altitude km:",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q:\n%s", want, output)
+		}
+	}
+}
+
+func TestAppendMetricHistoryKeepsLastTenSamples(t *testing.T) {
+	var history []tuiMetricSample
+	for i := 1; i <= 12; i++ {
+		history = appendMetricHistory(history, tuiMetricSample{
+			iteration: i,
+			scoreKM:   float64(i),
+		})
+	}
+
+	if len(history) != tuiMetricHistoryLimit {
+		t.Fatalf("history length = %d, want %d", len(history), tuiMetricHistoryLimit)
+	}
+	if history[0].iteration != 3 {
+		t.Fatalf("first iteration = %d, want 3", history[0].iteration)
+	}
+	if history[len(history)-1].iteration != 12 {
+		t.Fatalf("last iteration = %d, want 12", history[len(history)-1].iteration)
 	}
 }
 
@@ -252,11 +349,15 @@ func TestRenderTUIShowsBestCloseApproaches(t *testing.T) {
 	}
 	var stdout bytes.Buffer
 	err = renderTUI(&stdout, tuiState{
-		iteration:       2,
-		bestIteration:   1,
-		promoted:        false,
-		current:         evaluation,
-		best:            evaluation,
+		iteration:     2,
+		bestIteration: 1,
+		promoted:      false,
+		current:       evaluation,
+		best:          evaluation,
+		metricHistory: []tuiMetricSample{
+			{iteration: 1, scoreKM: 100},
+			{iteration: 2, scoreKM: 25},
+		},
 		catalogCount:    2,
 		closeApproachKM: 100,
 		top:             1,
@@ -274,6 +375,8 @@ func TestRenderTUIShowsBestCloseApproaches(t *testing.T) {
 		"Best filled top-1 average km: 25.000",
 		"Top 1 close approaches",
 		"ISS COPY",
+		"Last 10 metric values",
+		"100.000 km",
 		"Press Ctrl-C to stop.",
 	} {
 		if !strings.Contains(output, want) {
@@ -312,7 +415,44 @@ func TestRunTUIRunsBoundedIterations(t *testing.T) {
 		"Kesslerize TUI",
 		"Iteration: 2",
 		"Top 1 close approaches",
+		"Last 10 metric values",
 		"ISS",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q:\n%s", want, output)
+		}
+	}
+}
+
+func TestRunTUIPrintsBestElementsOnInterrupt(t *testing.T) {
+	objects, err := readTLEs(strings.NewReader(issTLE + "\n" + issCopyTLE + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stdout := &cancelOnRenderWriter{cancel: cancel}
+	err = runTUI(ctx, stdout, objects, sampleTimes(time.Date(2020, 12, 14, 0, 0, 0, 0, time.UTC), 2*time.Second, time.Second), nil, runOptions{
+		duration:        2 * time.Second,
+		step:            time.Second,
+		top:             1,
+		closeApproachKM: 100,
+		seed:            1,
+		climbSteps:      0,
+		s2IndexLevel:    disabledS2Index,
+		start:           time.Date(2020, 12, 14, 0, 0, 0, 0, time.UTC),
+		tui:             true,
+	}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	output := stdout.String()
+	for _, want := range []string{
+		"Best orbit on interrupt:",
+		"Best orbit elements:",
+		"Inclination deg:",
+		"Mean motion rev/day:",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("output missing %q:\n%s", want, output)

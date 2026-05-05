@@ -23,12 +23,13 @@ import (
 )
 
 type object struct {
-	name     string
-	line1    string
-	line2    string
-	elements orbitElements
-	tle      *sgp4go.TLE
-	norad    int
+	name      string
+	line1     string
+	line2     string
+	elements  orbitElements
+	tle       *sgp4go.TLE
+	norad     int
+	synthetic bool
 }
 
 type closestApproach struct {
@@ -88,6 +89,7 @@ type runOptions struct {
 	s2IndexLevel    int
 	start           time.Time
 	tui             bool
+	randomLEO       bool
 }
 
 type tuiState struct {
@@ -97,6 +99,7 @@ type tuiState struct {
 	current         orbitEvaluation
 	best            orbitEvaluation
 	bestSummary     *climbSummary
+	metricHistory   []tuiMetricSample
 	catalogCount    int
 	closeApproachKM float64
 	top             int
@@ -105,10 +108,21 @@ type tuiState struct {
 	step            time.Duration
 }
 
+type tuiMetricSample struct {
+	iteration int
+	scoreKM   float64
+}
+
 const (
-	disabledS2Index = -1
-	earthRadiusKM   = 6371.0
-	tuiBarWidth     = 50
+	disabledS2Index                  = -1
+	noCatalogObjectIndex             = -1
+	earthRadiusKM                    = 6371.0
+	wgs84EquatorialRadiusKM          = 6378.137
+	earthGravitationalParameterKM3S2 = 398600.4418
+	secondsPerDay                    = 86400.0
+	syntheticLEOMaxEccentricity      = 0.02
+	tuiMetricHistoryLimit            = 10
+	tuiBarWidth                      = 50
 )
 
 func main() {
@@ -140,7 +154,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Usage: kesslerize <subcommand> [flags]")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Subcommands:")
-	fmt.Fprintln(w, "  run    sample one catalog orbit and rank closest approaches")
+	fmt.Fprintln(w, "  run    evaluate one orbit and rank closest approaches")
 }
 
 func runCommand(args []string, stdout, stderr io.Writer) error {
@@ -152,11 +166,12 @@ func runCommand(args []string, stdout, stderr io.Writer) error {
 	step := fs.Duration("step", time.Second, "propagation time step")
 	top := fs.Int("top", 10, "number of closest approaches to report")
 	closeApproachText := fs.String("close-approach", "100km", "maximum close-approach distance to score and report")
-	seed := fs.Int64("seed", time.Now().UnixNano(), "random seed for catalog sampling")
-	target := fs.Int("target", 0, "NORAD catalog number to evaluate instead of sampling")
+	seed := fs.Int64("seed", time.Now().UnixNano(), "random seed for catalog sampling and generated orbits")
+	target := fs.Int("target", 0, "NORAD catalog number to evaluate, or template when -random-leo is set")
 	climbSteps := fs.Int("climb", 0, "hill-climbing steps to run before reporting")
 	s2IndexLevel := fs.Int("s2-index", disabledS2Index, "S2 cell level to use for hill-climbing index")
 	tui := fs.Bool("tui", false, "run a continuous terminal UI search")
+	randomLEO := fs.Bool("random-leo", false, "generate a synthetic LEO orbit instead of sampling a catalog orbit")
 	startText := fs.String("start", "", "UTC start time in RFC3339 format")
 
 	fs.Usage = func() {
@@ -226,6 +241,7 @@ func runCommand(args []string, stdout, stderr io.Writer) error {
 		s2IndexLevel:    *s2IndexLevel,
 		start:           start,
 		tui:             *tui,
+		randomLEO:       *randomLEO,
 	}
 
 	times := sampleTimes(options.start, options.duration, options.step)
@@ -243,7 +259,8 @@ func runCommand(args []string, stdout, stderr io.Writer) error {
 		return runTUI(ctx, stdout, objects, times, s2Index, options, 0)
 	}
 
-	sampled, sampledIndex, err := selectObject(objects, *target, *seed)
+	rng := rand.New(rand.NewSource(options.seed))
+	sampled, sampledIndex, err := selectRunObject(objects, options, 1, rng)
 	if err != nil {
 		return err
 	}
@@ -407,6 +424,44 @@ func selectObject(objects []object, target int, seed int64) (object, int, error)
 	return objects[index], index, nil
 }
 
+func selectRunObject(objects []object, options runOptions, iteration int, rng *rand.Rand) (object, int, error) {
+	if options.randomLEO {
+		return generateRandomLEOObject(objects, options.target, rng)
+	}
+	if iteration == 1 && options.target > 0 {
+		return selectObject(objects, options.target, 0)
+	}
+
+	index := rng.Intn(len(objects))
+	return objects[index], index, nil
+}
+
+func generateRandomLEOObject(objects []object, target int, rng *rand.Rand) (object, int, error) {
+	template, _, err := selectTemplateObject(objects, target, rng)
+	if err != nil {
+		return object{}, 0, err
+	}
+
+	generated, err := objectWithElements(template, randomLEOElements(rng))
+	if err != nil {
+		return object{}, 0, fmt.Errorf("create random LEO orbit: %w", err)
+	}
+
+	generated.name = fmt.Sprintf("Random LEO orbit from %s", template.name)
+	generated.norad = 0
+	generated.synthetic = true
+	return generated, noCatalogObjectIndex, nil
+}
+
+func selectTemplateObject(objects []object, target int, rng *rand.Rand) (object, int, error) {
+	if target > 0 {
+		return selectObject(objects, target, 0)
+	}
+
+	index := rng.Intn(len(objects))
+	return objects[index], index, nil
+}
+
 func evaluateRun(objects []object, sampled object, sampledIndex int, times []time.Time, seed int64, climbSteps, objectiveCount int, s2Index *s2TickIndex, closeApproachKM float64) (orbitEvaluation, *climbSummary, error) {
 	if s2Index != nil {
 		return evaluateRunWithS2Index(sampled, sampledIndex, times, seed, climbSteps, objectiveCount, s2Index, closeApproachKM)
@@ -561,28 +616,39 @@ func evaluateOrbitWithS2Index(candidate object, skipIndex int, index *s2TickInde
 	}, nil
 }
 
-func runTUI(ctx context.Context, w io.Writer, objects []object, times []time.Time, s2Index *s2TickIndex, options runOptions, maxIterations int) error {
+func runTUI(ctx context.Context, w io.Writer, objects []object, times []time.Time, s2Index *s2TickIndex, options runOptions, maxIterations int) (err error) {
 	rng := rand.New(rand.NewSource(options.seed))
 	var best orbitEvaluation
 	var bestSummary *climbSummary
 	var bestIteration int
+	var metricHistory []tuiMetricSample
 	haveBest := false
 
 	if _, err := io.WriteString(w, "\x1b[?25l"); err != nil {
 		return fmt.Errorf("write TUI: %w", err)
 	}
+	cursorHidden := true
 	defer func() {
-		_, _ = io.WriteString(w, "\x1b[?25h\n")
+		if cursorHidden {
+			err = errors.Join(err, showTUICursor(w))
+		}
 	}()
 
 	for iteration := 1; ; iteration++ {
 		select {
 		case <-ctx.Done():
+			if err := showTUICursor(w); err != nil {
+				return err
+			}
+			cursorHidden = false
+			if haveBest {
+				return printTUIBestOrbitElements(w, best)
+			}
 			return nil
 		default:
 		}
 
-		sampled, sampledIndex, err := selectTUIObject(objects, options.target, iteration, rng)
+		sampled, sampledIndex, err := selectRunObject(objects, options, iteration, rng)
 		if err != nil {
 			return err
 		}
@@ -610,6 +676,10 @@ func runTUI(ctx context.Context, w io.Writer, objects []object, times []time.Tim
 			haveBest = true
 			promoted = true
 		}
+		metricHistory = appendMetricHistory(metricHistory, tuiMetricSample{
+			iteration: iteration,
+			scoreKM:   evaluation.scoreKM,
+		})
 
 		state := tuiState{
 			iteration:       iteration,
@@ -618,6 +688,7 @@ func runTUI(ctx context.Context, w io.Writer, objects []object, times []time.Tim
 			current:         evaluation,
 			best:            best,
 			bestSummary:     bestSummary,
+			metricHistory:   metricHistory,
 			catalogCount:    len(objects),
 			closeApproachKM: options.closeApproachKM,
 			top:             options.top,
@@ -635,13 +706,35 @@ func runTUI(ctx context.Context, w io.Writer, objects []object, times []time.Tim
 	}
 }
 
-func selectTUIObject(objects []object, target, iteration int, rng *rand.Rand) (object, int, error) {
-	if iteration == 1 && target > 0 {
-		return selectObject(objects, target, 0)
+func appendMetricHistory(history []tuiMetricSample, sample tuiMetricSample) []tuiMetricSample {
+	history = append(history, sample)
+	if len(history) <= tuiMetricHistoryLimit {
+		return history
 	}
 
-	index := rng.Intn(len(objects))
-	return objects[index], index, nil
+	next := make([]tuiMetricSample, tuiMetricHistoryLimit)
+	copy(next, history[len(history)-tuiMetricHistoryLimit:])
+	return next
+}
+
+func showTUICursor(w io.Writer) error {
+	if _, err := io.WriteString(w, "\x1b[?25h\n"); err != nil {
+		return fmt.Errorf("write TUI: %w", err)
+	}
+	return nil
+}
+
+func printTUIBestOrbitElements(w io.Writer, best orbitEvaluation) error {
+	var out strings.Builder
+	fmt.Fprintln(&out, "Best orbit on interrupt:")
+	fmt.Fprintf(&out, "Name: %s\n", best.orbit.name)
+	printOrbitNORAD(&out, best.orbit)
+	fmt.Fprintf(&out, "Filled top score km: %s\n", formatScoreKM(best.scoreKM))
+	printOrbitElements(&out, "Best orbit elements:", best.orbit.elements)
+	if _, err := io.WriteString(w, out.String()); err != nil {
+		return fmt.Errorf("write TUI: %w", err)
+	}
+	return nil
 }
 
 func renderTUI(w io.Writer, state tuiState) error {
@@ -652,7 +745,8 @@ func renderTUI(w io.Writer, state tuiState) error {
 	fmt.Fprintf(&out, "Promoted this iteration: %t\n", state.promoted)
 	fmt.Fprintf(&out, "Best iteration: %d\n", state.bestIteration)
 	fmt.Fprintf(&out, "Best orbit: %s\n", state.best.orbit.name)
-	fmt.Fprintf(&out, "Best NORAD: %d\n", state.best.orbit.norad)
+	fmt.Fprint(&out, "Best ")
+	printOrbitNORAD(&out, state.best.orbit)
 	fmt.Fprintf(&out, "Best filled top-%d average km: %s\n", state.top, formatScoreKM(state.best.scoreKM))
 	fmt.Fprintf(&out, "Current orbit: %s\n", state.current.orbit.name)
 	fmt.Fprintf(&out, "Current filled top-%d average km: %s\n", state.top, formatScoreKM(state.current.scoreKM))
@@ -687,6 +781,23 @@ func renderTUI(w io.Writer, state tuiState) error {
 				approach.distanceKM,
 				approach.object.norad,
 				clipString(approach.object.name, 32),
+			)
+		}
+	}
+	fmt.Fprintln(&out)
+	fmt.Fprintln(&out, "Last 10 metric values")
+	if len(state.metricHistory) == 0 {
+		fmt.Fprintln(&out, "No metric values yet.")
+	} else {
+		for _, sample := range state.metricHistory {
+			bar := closeApproachBar(sample.scoreKM, state.closeApproachKM, tuiBarWidth)
+			fmt.Fprintf(
+				&out,
+				"%2d %-*s %8.3f km\n",
+				sample.iteration,
+				tuiBarWidth,
+				bar,
+				sample.scoreKM,
 			)
 		}
 	}
@@ -798,6 +909,78 @@ func perturbOrbitElements(elements orbitElements, rng *rand.Rand) orbitElements 
 	elements.meanAnomalyDeg = normalizeDegrees(elements.meanAnomalyDeg + rng.NormFloat64()*0.10)
 	elements.meanMotionRevDay = clamp(elements.meanMotionRevDay+rng.NormFloat64()*0.0002, 1, 18)
 	return elements
+}
+
+func randomLEOElements(rng *rand.Rand) orbitElements {
+	perigeeAltitudeKM := randomLEOPerigeeAltitudeKM(rng)
+	apogeeAltitudeKM := perigeeAltitudeKM + randomLEOApogeeDeltaKM(rng)
+	maxApogeeAltitudeKM := maxApogeeAltitudeForEccentricity(perigeeAltitudeKM, syntheticLEOMaxEccentricity)
+	apogeeAltitudeKM = min(apogeeAltitudeKM, maxApogeeAltitudeKM)
+
+	rp := wgs84EquatorialRadiusKM + perigeeAltitudeKM
+	ra := wgs84EquatorialRadiusKM + apogeeAltitudeKM
+	semiMajorAxisKM := (rp + ra) / 2
+	eccentricity := max((ra-rp)/(ra+rp), 0.0000001)
+
+	return orbitElements{
+		inclinationDeg:   randomLEOInclinationDeg(rng),
+		raanDeg:          randomDegrees(rng),
+		eccentricity:     eccentricity,
+		argPerigeeDeg:    randomDegrees(rng),
+		meanAnomalyDeg:   randomDegrees(rng),
+		meanMotionRevDay: meanMotionRevDay(semiMajorAxisKM),
+	}
+}
+
+func randomLEOPerigeeAltitudeKM(rng *rand.Rand) float64 {
+	switch r := rng.Float64(); {
+	case r < 0.70:
+		return 500 + rng.Float64()*100
+	case r < 0.95:
+		return 400 + rng.Float64()*400
+	default:
+		return 800 + rng.Float64()*400
+	}
+}
+
+func randomLEOApogeeDeltaKM(rng *rand.Rand) float64 {
+	switch r := rng.Float64(); {
+	case r < 0.85:
+		return 1 + rng.Float64()*49
+	case r < 0.98:
+		return 50 + rng.Float64()*250
+	default:
+		return 300 + rng.Float64()*500
+	}
+}
+
+func randomLEOInclinationDeg(rng *rand.Rand) float64 {
+	switch r := rng.Float64(); {
+	case r < 0.40:
+		return clamp(53+rng.NormFloat64()*1.5, 0.001, 179.999)
+	case r < 0.55:
+		return clamp(43+rng.NormFloat64()*1.5, 0.001, 179.999)
+	case r < 0.70:
+		return clamp(70+rng.NormFloat64()*2, 0.001, 179.999)
+	case r < 0.85:
+		return clamp(97.5+rng.NormFloat64(), 0.001, 179.999)
+	default:
+		return 30 + rng.Float64()*70
+	}
+}
+
+func maxApogeeAltitudeForEccentricity(perigeeAltitudeKM, maxEccentricity float64) float64 {
+	rp := wgs84EquatorialRadiusKM + perigeeAltitudeKM
+	return rp*(1+maxEccentricity)/(1-maxEccentricity) - wgs84EquatorialRadiusKM
+}
+
+func meanMotionRevDay(semiMajorAxisKM float64) float64 {
+	nRadSec := math.Sqrt(earthGravitationalParameterKM3S2 / math.Pow(semiMajorAxisKM, 3))
+	return nRadSec * secondsPerDay / (2 * math.Pi)
+}
+
+func randomDegrees(rng *rand.Rand) float64 {
+	return rng.Float64() * 360
 }
 
 func objectWithElements(base object, elements orbitElements) (object, error) {
@@ -936,12 +1119,16 @@ func nonzeroDegrees(value float64) float64 {
 func printRunReport(w io.Writer, evaluation orbitEvaluation, summary *climbSummary, catalogCount int, closeApproachKM float64, start time.Time, duration, step time.Duration, seed int64, objectiveCount, reportCount int, approaches []closestApproach) error {
 	var report strings.Builder
 	if summary == nil {
-		fmt.Fprintf(&report, "Sampled orbit: %s\n", evaluation.orbit.name)
+		if evaluation.orbit.synthetic {
+			fmt.Fprintf(&report, "Generated orbit: %s\n", evaluation.orbit.name)
+		} else {
+			fmt.Fprintf(&report, "Sampled orbit: %s\n", evaluation.orbit.name)
+		}
 	} else {
 		fmt.Fprintf(&report, "Initial orbit: %s\n", summary.initialOrbit.name)
 		fmt.Fprintf(&report, "Final orbit: %s\n", evaluation.orbit.name)
 	}
-	fmt.Fprintf(&report, "NORAD: %d\n", evaluation.orbit.norad)
+	printOrbitNORAD(&report, evaluation.orbit)
 	fmt.Fprintf(&report, "Catalog objects: %d\n", catalogCount)
 	fmt.Fprintf(&report, "Tracked objects: %d\n", trackedObjectCount(catalogCount, evaluation.skipped))
 	fmt.Fprintf(&report, "Compared objects: %d\n", len(evaluation.approaches))
@@ -959,7 +1146,9 @@ func printRunReport(w io.Writer, evaluation orbitEvaluation, summary *climbSumma
 		}
 		fmt.Fprintf(&report, "Initial filled top-%d average km: %s\n", objectiveCount, formatScoreKM(summary.initialScoreKM))
 		fmt.Fprintf(&report, "Final filled top-%d average km: %s\n", objectiveCount, formatScoreKM(summary.finalScoreKM))
-		printOrbitElements(&report, evaluation.orbit.elements)
+		printOrbitElements(&report, "Final orbit elements:", evaluation.orbit.elements)
+	} else if evaluation.orbit.synthetic {
+		printOrbitElements(&report, "Orbit elements:", evaluation.orbit.elements)
 	}
 	if evaluation.firstErr != nil {
 		fmt.Fprintf(&report, "First skipped-object error: %v\n", evaluation.firstErr)
@@ -1000,12 +1189,31 @@ func formatScoreKM(score float64) string {
 	return fmt.Sprintf("%.3f", score)
 }
 
-func printOrbitElements(w io.Writer, elements orbitElements) {
-	fmt.Fprintln(w, "Final orbit elements:")
+func printOrbitNORAD(w io.Writer, obj object) {
+	if obj.synthetic {
+		fmt.Fprintln(w, "NORAD: synthetic")
+		return
+	}
+	fmt.Fprintf(w, "NORAD: %d\n", obj.norad)
+}
+
+func printOrbitElements(w io.Writer, title string, elements orbitElements) {
+	perigeeAltitudeKM, apogeeAltitudeKM := orbitAltitudeRangeKM(elements)
+	fmt.Fprintln(w, title)
 	fmt.Fprintf(w, "  Inclination deg: %.6f\n", elements.inclinationDeg)
 	fmt.Fprintf(w, "  RAAN deg: %.6f\n", elements.raanDeg)
 	fmt.Fprintf(w, "  Eccentricity: %.8f\n", elements.eccentricity)
 	fmt.Fprintf(w, "  Argument of perigee deg: %.6f\n", elements.argPerigeeDeg)
 	fmt.Fprintf(w, "  Mean anomaly deg: %.6f\n", elements.meanAnomalyDeg)
 	fmt.Fprintf(w, "  Mean motion rev/day: %.8f\n", elements.meanMotionRevDay)
+	fmt.Fprintf(w, "  Perigee altitude km: %.3f\n", perigeeAltitudeKM)
+	fmt.Fprintf(w, "  Apogee altitude km: %.3f\n", apogeeAltitudeKM)
+}
+
+func orbitAltitudeRangeKM(elements orbitElements) (float64, float64) {
+	nRadSec := elements.meanMotionRevDay * 2 * math.Pi / secondsPerDay
+	semiMajorAxisKM := math.Cbrt(earthGravitationalParameterKM3S2 / (nRadSec * nRadSec))
+	perigeeAltitudeKM := semiMajorAxisKM*(1-elements.eccentricity) - wgs84EquatorialRadiusKM
+	apogeeAltitudeKM := semiMajorAxisKM*(1+elements.eccentricity) - wgs84EquatorialRadiusKM
+	return perigeeAltitudeKM, apogeeAltitudeKM
 }
