@@ -16,7 +16,9 @@ Distance ranking uses the minimum ECI separation for each other catalog object o
 
 The command uses only the Go standard library plus the SGP4 package named in the project notes.  CLI parsing uses `flag` to keep the first command small.
 
-The Makefile builds the binary into `bin/kesslerize`.  The download target fetches the CelesTrak Starlink TLE catalog into `starlink.tle` by default.  The run target uses that same file by default and accepts `TLE`, `DURATION`, and `STEP` overrides.
+The hill-climbing mode starts from the sampled catalog orbit and evaluates one random neighboring orbit per step.  A candidate replaces the current orbit only when it reduces the average distance of the ten closest approaches.  The mutated orbit uses `sgp4go.TLE.Set` rather than rewriting TLE text.
+
+The Makefile builds the binary into `bin/kesslerize`.  The download target fetches the CelesTrak Starlink TLE catalog into `starlink.tle` by default.  The run target uses that same file by default and accepts `TLE` and `CLIMB` overrides.
 
 ## Plan
 
@@ -28,3 +30,4 @@ The Makefile builds the binary into `bin/kesslerize`.  The download target fetch
 - [x] Add a tight `.gitignore`.
 - [x] Add `build` and `run` Makefile targets.
 - [x] Add a `download` Makefile target for the Starlink TLE catalog.
+- [x] Add optional hill-climbing for sampled orbits.

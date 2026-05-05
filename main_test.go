@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +34,12 @@ func TestReadTLEs(t *testing.T) {
 	}
 	if objects[1].name != "NORAD 43013" {
 		t.Fatalf("got fallback name %q", objects[1].name)
+	}
+	if diff := math.Abs(objects[0].elements.meanMotionRevDay - 15.49184106); diff > 0.00000001 {
+		t.Fatalf("mean motion diff = %g", diff)
+	}
+	if diff := math.Abs(objects[0].elements.eccentricity - 0.0001731); diff > 0.0000001 {
+		t.Fatalf("eccentricity diff = %g", diff)
 	}
 }
 
@@ -73,6 +80,43 @@ func TestRunCommandReportsClosestApproach(t *testing.T) {
 		"Sampled orbit: ISS (ZARYA)",
 		"Closest approaches: 1",
 		"NORAD 43013",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("output missing %q:\n%s", want, output)
+		}
+	}
+}
+
+func TestRunCommandWithClimbReportsFinalOrbit(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sample.tle")
+	if err := os.WriteFile(path, []byte(issTLE+"\n"+noNameTLE+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stdout bytes.Buffer
+	err := runCommand([]string{
+		"-tle", path,
+		"-duration", "2s",
+		"-step", "1s",
+		"-top", "1",
+		"-target", "25544",
+		"-start", "2020-12-14T00:00:00Z",
+		"-seed", "1",
+		"--climb", "2",
+	}, &stdout, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	output := stdout.String()
+	for _, want := range []string{
+		"Initial orbit: ISS (ZARYA)",
+		"Final orbit: ISS (ZARYA)",
+		"Climb steps: 2",
+		"Initial top-10 average km:",
+		"Final orbit elements:",
+		"Closest approaches: 1",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("output missing %q:\n%s", want, output)
