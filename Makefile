@@ -1,0 +1,15 @@
+BIN := bin/kesslerize
+TLE ?= starlink.tle
+STARLINK_TLE_URL := https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=tle
+
+.PHONY: build download run
+
+build:
+	go build -o $(BIN) .
+
+download:
+	mkdir -p $(dir $(TLE))
+	curl -fsSL '$(STARLINK_TLE_URL)' -o '$(TLE)'
+
+run: build
+	$(BIN) run -tle $(TLE) -duration 1m -step 1s

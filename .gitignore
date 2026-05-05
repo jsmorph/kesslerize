@@ -1,0 +1,5 @@
+/bin/
+/kesslerize
+/*.test
+/coverage.out
+/starlink.tle
